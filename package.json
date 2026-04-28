@@ -1,0 +1,10 @@
+{
+  "name": "gemini-command-center",
+  "scripts": {
+    "start:backend": "node backend/server.js",
+    "start:frontend": "cd frontend && npm run electron:dev"
+  },
+  "dependencies": {
+    "@google/generative-ai": "^0.24.1"
+  }
+}

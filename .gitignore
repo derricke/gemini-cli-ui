@@ -1,0 +1,88 @@
+# ── Environment & secrets ────────────────────────────────────────────────────
+.env
+.env.*
+.env.local
+.env.*.local
+!.env.example
+!.env.*.example
+
+# ── Dependencies ──────────────────────────────────────────────────────────────
+node_modules/
+.pnp
+.pnp.js
+.yarn/install-state.gz
+
+# ── Build output ──────────────────────────────────────────────────────────────
+dist/
+dist-electron/
+out/
+build/
+*.tsbuildinfo
+
+# ── Vite ──────────────────────────────────────────────────────────────────────
+.vite/
+frontend/.vite/
+
+# ── Electron builder output ───────────────────────────────────────────────────
+release/
+*.exe
+*.dmg
+*.deb
+*.AppImage
+*.snap
+*.zip
+*.tar.gz
+!frontend/dist-electron/win-unpacked/**
+
+# ── Logs ──────────────────────────────────────────────────────────────────────
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# ── Runtime & cache ───────────────────────────────────────────────────────────
+.cache/
+.parcel-cache/
+.eslintcache
+.stylelintcache
+
+# ── OS generated ──────────────────────────────────────────────────────────────
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+desktop.ini
+
+# ── Editor / IDE ──────────────────────────────────────────────────────────────
+.idea/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+*.swp
+*.swo
+.vscode/settings.json
+.vscode/launch.json
+.vscode/*.code-snippets
+
+# ── TypeScript ────────────────────────────────────────────────────────────────
+*.js.map
+*.d.ts.map
+
+# ── Testing ───────────────────────────────────────────────────────────────────
+coverage/
+.nyc_output/
+
+# ── Misc ──────────────────────────────────────────────────────────────────────
+*.pid
+*.seed
+*.pid.lock
+.node_repl_history
+.npm

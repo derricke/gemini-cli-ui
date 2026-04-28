@@ -1,0 +1,20 @@
+[
+  {
+    "id": "a1",
+    "title": "Daily Standup",
+    "time": "10:00 AM",
+    "participants": ["Alice", "Bob", "Charlie"]
+  },
+  {
+    "id": "a2",
+    "title": "Q3 Planning",
+    "time": "2:00 PM",
+    "participants": ["Boss", "Derrick", "Eve"]
+  },
+  {
+    "id": "a3",
+    "title": "1:1 with Alice",
+    "time": "4:30 PM",
+    "participants": ["Alice"]
+  }
+]

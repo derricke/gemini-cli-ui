@@ -1,0 +1,23 @@
+[
+  {
+    "id": "e1",
+    "sender": "boss@example.com",
+    "subject": "Q3 Planning Meeting",
+    "snippet": "Are we still on for the Q3 planning meeting at 2 PM?",
+    "unread": true
+  },
+  {
+    "id": "e2",
+    "sender": "github@github.com",
+    "subject": "[GitHub] Please review pull request #402",
+    "snippet": "Derrick has requested your review on gemini-cli-ui#402",
+    "unread": true
+  },
+  {
+    "id": "e3",
+    "sender": "hr@example.com",
+    "subject": "Benefits Enrollment Reminder",
+    "snippet": "Please remember to submit your benefits enrollment forms by Friday.",
+    "unread": false
+  }
+]
