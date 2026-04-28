@@ -6,6 +6,16 @@
 !.env.example
 !.env.*.example
 
+# ── Python environments ──────────────────────────────────────────────────────
+.venv/
+venv/
+.graphify-venv/
+
+# ── Graphify output ──────────────────────────────────────────────────────────
+graphify-out/
+backend/graphify-out/
+frontend/graphify-out/
+
 # ── Dependencies ──────────────────────────────────────────────────────────────
 node_modules/
 .pnp
