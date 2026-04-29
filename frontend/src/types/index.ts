@@ -3,6 +3,11 @@ export interface Message {
   role: 'user' | 'assistant' | 'system';
   content: string;
   timestamp: number;
+  meta?: {
+    model?: string;
+    inputTokens?: number;
+    outputTokens?: number;
+  };
 }
 
 export interface ToolCall {
@@ -18,6 +23,7 @@ export interface Session {
   name: string;
   messages: Message[];
   createdAt: number;
+  updatedAt?: number;
 }
 
 export interface AgendaItem {

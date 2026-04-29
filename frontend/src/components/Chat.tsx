@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect, useCallback } from 'react';
 import ReactMarkdown from 'react-markdown';
 import { SendHorizontal } from 'lucide-react';
 import { io, Socket } from 'socket.io-client';
@@ -8,8 +8,10 @@ import { ToolPrompt } from './ToolPrompt';
 interface ChatProps {
   messages: Message[];
   onAddMessage: (msg: Message) => void;
-  onUpdateMessage: (id: string, newContent: string) => void;
+  onUpdateMessage: (id: string, patch: Partial<Message>) => void;
   onAppendMessage: (id: string, chunk: string) => void;
+  onUpdateMessageMeta: (id: string, metaPatch: NonNullable<Message['meta']>) => void;
+  onConnectionStateChange?: (state: 'connected' | 'reconnecting' | 'offline') => void;
 }
 
 interface ChatDonePayload {
@@ -23,10 +25,20 @@ interface ChatErrorPayload {
   timestamp?: string;
 }
 
-export function Chat({ messages, onAddMessage, onUpdateMessage, onAppendMessage }: ChatProps) {
+interface ChatMetaPayload {
+  model?: string;
+  inputTokens?: number;
+  outputTokens?: number;
+}
+
+const formatTokens = (count: number) => {
+  return new Intl.NumberFormat('en-US').format(count);
+};
+
+export function Chat({ messages, onAddMessage, onUpdateMessage, onAppendMessage, onUpdateMessageMeta, onConnectionStateChange }: ChatProps) {
   const [input, setInput] = useState('');
   const [activeToolCall, setActiveToolCall] = useState<ToolCall | null>(null);
-  const [connectionState, setConnectionState] = useState<'connected' | 'reconnecting' | 'offline'>('offline');
+  const [acpState, setAcpState] = useState<'ready' | 'connecting' | 'offline'>('connecting');
   const scrollRef = useRef<HTMLDivElement>(null);
   const socketRef = useRef<Socket | null>(null);
   const currentAiMsgIdRef = useRef<string | null>(null);
@@ -35,6 +47,68 @@ export function Chat({ messages, onAddMessage, onUpdateMessage, onAppendMessage 
   const reconnectMessageIdRef = useRef<string | null>(null);
   const reconnectTickerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const reconnectDotCountRef = useRef(1);
+  const pendingAssistantMetaRef = useRef<NonNullable<Message['meta']>>({});
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const [skills, setSkills] = useState<string[]>([]);
+  const [selectedSkill, setSelectedSkill] = useState('');
+
+  const fetchSkills = useCallback(async () => {
+    try {
+      const res = await fetch('http://localhost:31337/api/workspace/skills');
+      if (!res.ok) {
+        return;
+      }
+
+      const data = await res.json();
+      if (Array.isArray(data?.skills)) {
+        setSkills(data.skills.filter((skill: unknown) => typeof skill === 'string' && skill.trim().length > 0));
+      }
+    } catch {
+      // Backend may be unavailable during startup.
+    }
+  }, []);
+
+  const streamStatusPrefixes = ['[Backend]', '[ContextCompression]', '[ACP STDERR]', '[Backend Warning]', '[Backend Error]'];
+
+  const splitStatusFromStream = useCallback((raw: string) => {
+    const normalized = raw.replace(/\r\n/g, '\n');
+    const lines = normalized.split('\n');
+    const statusLines: string[] = [];
+    const contentLines: string[] = [];
+
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) {
+        if (contentLines.length > 0) {
+          contentLines.push('');
+        }
+        continue;
+      }
+
+      const hasStatusPrefix = streamStatusPrefixes.some(prefix => trimmed.startsWith(prefix));
+      if (!hasStatusPrefix) {
+        contentLines.push(line);
+        continue;
+      }
+
+      const splitAt = trimmed.indexOf('. ');
+      if (splitAt > 0) {
+        const statusText = trimmed.slice(0, splitAt + 1).trim();
+        const trailing = trimmed.slice(splitAt + 2).trim();
+        statusLines.push(statusText);
+        if (trailing) {
+          contentLines.push(trailing);
+        }
+      } else {
+        statusLines.push(trimmed);
+      }
+    }
+
+    return {
+      statusLines,
+      content: contentLines.join('\n')
+    };
+  }, []);
 
   useEffect(() => {
     const addSystemMessage = (content: string) => {
@@ -77,7 +151,7 @@ export function Chat({ messages, onAddMessage, onUpdateMessage, onAppendMessage 
         }
 
         const dots = '.'.repeat(reconnectDotCountRef.current);
-        onUpdateMessage(msgId, `[Socket] Reconnecting${dots}`);
+        onUpdateMessage(msgId, { content: `[Socket] Reconnecting${dots}` });
         reconnectDotCountRef.current = (reconnectDotCountRef.current % 3) + 1;
       }, 550);
     };
@@ -94,6 +168,29 @@ export function Chat({ messages, onAddMessage, onUpdateMessage, onAppendMessage 
     });
 
     socketRef.current.on('chat_stream', (data: string) => {
+      const { statusLines, content } = splitStatusFromStream(data);
+
+      for (const statusLine of statusLines) {
+        addSystemMessage(statusLine);
+
+        if (
+          statusLine.includes('Gemini ACP process ready') ||
+          statusLine.includes('Gemini ACP session created') ||
+          statusLine.includes('Gemini ACP initialize completed') ||
+          statusLine.includes('Gemini ACP signaled ready')
+        ) {
+          setAcpState('ready');
+        }
+
+        if (statusLine.includes('Gemini CLI exited')) {
+          setAcpState('offline');
+        }
+      }
+
+      if (!content) {
+        return;
+      }
+
       if (!currentAiMsgIdRef.current) {
         // Create new AI message bubble if one doesn't exist
         const newId = Date.now().toString();
@@ -101,13 +198,43 @@ export function Chat({ messages, onAddMessage, onUpdateMessage, onAppendMessage 
         onAddMessage({
           id: newId,
           role: 'assistant',
-          content: data,
-          timestamp: Date.now()
+          content,
+          timestamp: Date.now(),
+          meta: { ...pendingAssistantMetaRef.current }
         });
+        pendingAssistantMetaRef.current = {};
       } else {
         // Append to existing bubble
-        onAppendMessage(currentAiMsgIdRef.current, data);
+        onAppendMessage(currentAiMsgIdRef.current, content);
       }
+    });
+
+    socketRef.current.on('chat_meta', (meta: ChatMetaPayload) => {
+      const metaPatch: NonNullable<Message['meta']> = {};
+      if (typeof meta?.model === 'string' && meta.model.trim()) {
+        metaPatch.model = meta.model.trim();
+      }
+      if (typeof meta?.inputTokens === 'number' && Number.isFinite(meta.inputTokens) && meta.inputTokens >= 0) {
+        metaPatch.inputTokens = Math.round(meta.inputTokens);
+      }
+      if (typeof meta?.outputTokens === 'number' && Number.isFinite(meta.outputTokens) && meta.outputTokens >= 0) {
+        metaPatch.outputTokens = Math.round(meta.outputTokens);
+      }
+
+      if (Object.keys(metaPatch).length === 0) {
+        return;
+      }
+
+      const currentMessageId = currentAiMsgIdRef.current;
+      if (currentMessageId) {
+        onUpdateMessageMeta(currentMessageId, metaPatch);
+        return;
+      }
+
+      pendingAssistantMetaRef.current = {
+        ...pendingAssistantMetaRef.current,
+        ...metaPatch
+      };
     });
 
     socketRef.current.on('tool_request', (toolCall: ToolCall) => {
@@ -124,7 +251,8 @@ export function Chat({ messages, onAddMessage, onUpdateMessage, onAppendMessage 
     });
 
     socketRef.current.on('connect_error', (err) => {
-      setConnectionState('reconnecting');
+      setAcpState('offline');
+      onConnectionStateChange?.('reconnecting');
       ensureReconnectMessage();
       if (!wasDisconnectedRef.current) {
         addSystemMessage(`[Socket Error] Failed to connect to backend: ${err.message}`);
@@ -134,21 +262,24 @@ export function Chat({ messages, onAddMessage, onUpdateMessage, onAppendMessage 
     });
 
     socketRef.current.on('connect', () => {
-      setConnectionState('connected');
+      setAcpState('connecting');
+      onConnectionStateChange?.('connected');
       reconnectInFlightRef.current = false;
       stopReconnectTicker();
 
       if (reconnectMessageIdRef.current) {
-        onUpdateMessage(reconnectMessageIdRef.current, '[Socket] Reconnected to backend.');
+        onUpdateMessage(reconnectMessageIdRef.current, { content: '[Socket] Reconnected to backend.' });
         reconnectMessageIdRef.current = null;
       } else if (wasDisconnectedRef.current) {
         addSystemMessage('[Socket] Reconnected to backend.');
       }
       wasDisconnectedRef.current = false;
+      fetchSkills();
     });
 
     socketRef.current.on('disconnect', (reason) => {
-      setConnectionState('reconnecting');
+      setAcpState('offline');
+      onConnectionStateChange?.('reconnecting');
       if (!wasDisconnectedRef.current) {
         addSystemMessage(`[Socket] Disconnected from backend (${reason})`);
       }
@@ -164,6 +295,7 @@ export function Chat({ messages, onAddMessage, onUpdateMessage, onAppendMessage 
 
     socketRef.current.on('chat_done', (payload: ChatDonePayload) => {
       currentAiMsgIdRef.current = null;
+      pendingAssistantMetaRef.current = {};
       if (!payload?.reason) return;
 
       if (payload.reason === 'send_request_error' || payload.reason === 'missing_connection') {
@@ -177,7 +309,7 @@ export function Chat({ messages, onAddMessage, onUpdateMessage, onAppendMessage 
         return;
       }
 
-      setConnectionState('reconnecting');
+      onConnectionStateChange?.('reconnecting');
       ensureReconnectMessage();
 
       reconnectInFlightRef.current = true;
@@ -198,8 +330,20 @@ export function Chat({ messages, onAddMessage, onUpdateMessage, onAppendMessage 
       clearInterval(reconnectPoll);
       stopReconnectTicker();
       socketRef.current?.disconnect();
+      onConnectionStateChange?.('offline');
     };
-  }, []);
+  }, [fetchSkills, splitStatusFromStream]);
+
+  useEffect(() => {
+    fetchSkills();
+    const skillsInterval = setInterval(fetchSkills, 30000);
+    return () => {
+      clearInterval(skillsInterval);
+    };
+  }, [fetchSkills]);
+
+  const acpBadgeClass = acpState === 'ready' ? 'state-connected' : acpState === 'connecting' ? 'state-reconnecting' : 'state-offline';
+  const acpBadgeLabel = acpState === 'ready' ? 'ACP Connected' : acpState === 'connecting' ? 'ACP Connecting' : 'ACP Disconnected';
 
   // Auto-scroll to bottom when messages change
   useEffect(() => {
@@ -222,6 +366,7 @@ export function Chat({ messages, onAddMessage, onUpdateMessage, onAppendMessage 
     socketRef.current?.emit('chat_message', input.trim());
     setInput('');
     currentAiMsgIdRef.current = null; // Ensure AI starts a new bubble
+    pendingAssistantMetaRef.current = {};
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
@@ -245,13 +390,26 @@ export function Chat({ messages, onAddMessage, onUpdateMessage, onAppendMessage 
     setActiveToolCall(null);
   };
 
+  const handleSkillChange = (value: string) => {
+    setSelectedSkill(value);
+    if (!value) {
+      return;
+    }
+
+    setInput(prev => {
+      const trimmed = prev.trimEnd();
+      return trimmed.length > 0 ? `${trimmed} /${value}` : `/${value} `;
+    });
+
+    setSelectedSkill('');
+    textareaRef.current?.focus();
+  };
+
   return (
     <div className="main-content">
       <div className="header">
         <h2>Command Center</h2>
-        <span className={`chat-connection-badge ${connectionState}`}>
-          {connectionState === 'connected' ? 'Connected' : connectionState === 'reconnecting' ? 'Reconnecting' : 'Offline'}
-        </span>
+        <span className={`chat-connection-badge ${acpBadgeClass}`}>{acpBadgeLabel}</span>
       </div>
       
       <div className="scrollable" ref={scrollRef}>
@@ -264,6 +422,19 @@ export function Chat({ messages, onAddMessage, onUpdateMessage, onAppendMessage 
 
         {messages.map(msg => (
           <div key={msg.id} className={`message ${msg.role}`}>
+            {msg.role === 'assistant' && (msg.meta?.model || typeof msg.meta?.inputTokens === 'number' || typeof msg.meta?.outputTokens === 'number') && (
+              <div className="message-meta-row">
+                {msg.meta?.model && (
+                  <span className="message-meta-chip">MODEL: {msg.meta.model}</span>
+                )}
+                {typeof msg.meta?.inputTokens === 'number' && (
+                  <span className="message-meta-chip">IN: {formatTokens(msg.meta.inputTokens)}</span>
+                )}
+                {typeof msg.meta?.outputTokens === 'number' && (
+                  <span className="message-meta-chip">OUT: {formatTokens(msg.meta.outputTokens)}</span>
+                )}
+              </div>
+            )}
             <div className="message-bubble">
               {msg.role === 'system' ? (
                 msg.content
@@ -288,6 +459,7 @@ export function Chat({ messages, onAddMessage, onUpdateMessage, onAppendMessage 
       <div className="chat-input-area">
         <div className="chat-input-wrapper">
           <textarea
+            ref={textareaRef}
             className="chat-input"
             placeholder="Type a command or query... (Shift+Enter for new line)"
             value={input}
@@ -295,6 +467,18 @@ export function Chat({ messages, onAddMessage, onUpdateMessage, onAppendMessage 
             onKeyDown={handleKeyDown}
             disabled={activeToolCall !== null}
           />
+          <select
+            className="chat-skill-select"
+            value={selectedSkill}
+            onChange={(e) => handleSkillChange(e.target.value)}
+            disabled={activeToolCall !== null || skills.length === 0}
+            title={skills.length === 0 ? 'No skills available yet' : 'Insert a slash skill command'}
+          >
+            <option value="">Skills</option>
+            {skills.map(skill => (
+              <option key={skill} value={skill}>{skill}</option>
+            ))}
+          </select>
           <button 
             className="primary" 
             onClick={handleSend}

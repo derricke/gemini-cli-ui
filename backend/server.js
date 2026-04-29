@@ -3,6 +3,9 @@ const http = require('http');
 const { Server } = require('socket.io');
 const cors = require('cors');
 const { spawn } = require('child_process');
+const os = require('os');
+const path = require('path');
+const fs = require('fs/promises');
 const { GoogleGenerativeAI } = require('@google/generative-ai');
 
 const app = express();
@@ -33,11 +36,14 @@ const CLI_MODEL_BY_TIER = {
 };
 const DEFAULT_CLI_MODEL = CLI_MODEL_BY_TIER.flash;
 const ROUTER_MODEL_ID = 'gemini-3.1-flash-lite-preview';
+const routerEnabled = process.env.ROUTER_ENABLED !== '0' && process.env.ROUTER_ENABLED !== 'false';
 // Trigger context compression (new session with parentSessionId) when token usage
 // in a prompt response exceeds this threshold. Keeps context window healthy.
 const CONTEXT_COMPRESSION_TOKEN_THRESHOLD = Number(process.env.CONTEXT_COMPRESSION_TOKEN_THRESHOLD || 300000);
-const routerApiKey = process.env.GEMINI_API_KEY;
-const routerClient = routerApiKey ? new GoogleGenerativeAI(routerApiKey) : null;
+const STREAM_COALESCE_MS = Number(process.env.STREAM_COALESCE_MS || 45);
+const STREAM_COALESCE_MAX_CHARS = Number(process.env.STREAM_COALESCE_MAX_CHARS || 320);
+const routerApiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
+const routerClient = routerEnabled && routerApiKey ? new GoogleGenerativeAI(routerApiKey) : null;
 const routerModel = routerClient
   ? routerClient.getGenerativeModel({ model: ROUTER_MODEL_ID })
   : null;
@@ -60,6 +66,8 @@ let pendingContextCompression = false;
 const sessionStreamText = new Map();
 // workspaceSessions: Map<scope, { sessionId, modelId }>
 const workspaceSessions = new Map();
+let mainStreamEmitBuffer = '';
+let mainStreamEmitTimer = null;
 
 // usageStats: Map<modelId, { model, requests, inputTokens, cacheReads, outputTokens, agents: Map<agentName, AgentUsage> }>
 const usageStats = new Map();
@@ -116,6 +124,45 @@ const serializeUsageStats = () => {
 
 const emitToSockets = (event, payload) => {
   connectedSockets.forEach((socket) => socket.emit(event, payload));
+};
+
+const flushMainStreamEmitBuffer = () => {
+  if (!mainStreamEmitBuffer) {
+    return;
+  }
+
+  emitToSockets('chat_stream', mainStreamEmitBuffer);
+  mainStreamEmitBuffer = '';
+};
+
+const scheduleMainStreamEmitFlush = () => {
+  if (mainStreamEmitTimer) {
+    return;
+  }
+
+  mainStreamEmitTimer = setTimeout(() => {
+    mainStreamEmitTimer = null;
+    flushMainStreamEmitBuffer();
+  }, STREAM_COALESCE_MS);
+};
+
+const queueMainStreamTextForEmit = (text) => {
+  if (!text) {
+    return;
+  }
+
+  mainStreamEmitBuffer += text;
+
+  if (mainStreamEmitBuffer.length >= STREAM_COALESCE_MAX_CHARS || mainStreamEmitBuffer.includes('\n\n')) {
+    if (mainStreamEmitTimer) {
+      clearTimeout(mainStreamEmitTimer);
+      mainStreamEmitTimer = null;
+    }
+    flushMainStreamEmitBuffer();
+    return;
+  }
+
+  scheduleMainStreamEmitFlush();
 };
 
 const appendSessionStreamText = (sessionId, text) => {
@@ -198,7 +245,11 @@ const determineRequiredModel = async (userPrompt) => {
   if (!routerModel) {
     if (!hasLoggedRouterFallback) {
       hasLoggedRouterFallback = true;
-      console.warn('[Router] GEMINI_API_KEY not set for @google/generative-ai, defaulting prompts to flash tier');
+      if (!routerEnabled) {
+        console.warn('[Router] Disabled by ROUTER_ENABLED, defaulting prompts to flash tier');
+      } else {
+        console.warn('[Router] No GEMINI_API_KEY or GOOGLE_API_KEY set for @google/generative-ai, defaulting prompts to flash tier');
+      }
     }
     return DEFAULT_CLI_MODEL;
   }
@@ -381,7 +432,7 @@ const handleRpcNotification = (message) => {
       appendSessionStreamText(sessionId, content.text);
       // Only stream to the chat UI for the main chat session
       if (sessionId === currentSessionId) {
-        emitToSockets('chat_stream', content.text);
+        queueMainStreamTextForEmit(content.text);
       }
     }
     return;
@@ -538,6 +589,11 @@ const stopAcpProcess = (reason) => {
   currentCliModel = null;
   workspaceSessions.clear();
   pendingContextCompression = false;
+  if (mainStreamEmitTimer) {
+    clearTimeout(mainStreamEmitTimer);
+    mainStreamEmitTimer = null;
+  }
+  mainStreamEmitBuffer = '';
   settlePendingRpcRequests(new Error(`ACP stopped: ${reason}`));
   pendingToolCalls.forEach(({ reject }) => reject(new Error(`ACP stopped: ${reason}`)));
   pendingToolCalls.clear();
@@ -675,6 +731,423 @@ const extractTokenCount = (promptResult) => {
   );
 };
 
+const extractMessageTokenBreakdown = (promptResult) => {
+  const quotaTokenCount = promptResult?._meta?.quota?.token_count;
+  if (quotaTokenCount) {
+    return {
+      inputTokens: quotaTokenCount.input_tokens || 0,
+      outputTokens: quotaTokenCount.output_tokens || 0
+    };
+  }
+
+  const acpMeta = promptResult?.usageMetadata;
+  return {
+    inputTokens: acpMeta?.promptTokenCount || acpMeta?.inputTokenCount || 0,
+    outputTokens: acpMeta?.candidatesTokenCount || acpMeta?.outputTokenCount || 0
+  };
+};
+
+const parseSimpleList = (rawText) => {
+  if (!rawText || typeof rawText !== 'string') {
+    return [];
+  }
+
+  const items = [];
+  const seen = new Set();
+  const lines = rawText.split(/\r?\n/);
+
+  for (const line of lines) {
+    let text = line.trim();
+    if (!text || text === '```') {
+      continue;
+    }
+
+    if (text.startsWith('#') || text.startsWith('>')) {
+      continue;
+    }
+
+    if (text.includes('|')) {
+      const columns = text
+        .split('|')
+        .map((part) => part.trim())
+        .filter(Boolean);
+
+      if (columns.length > 0 && !/^[-:]+$/.test(columns[0])) {
+        text = columns[0];
+      }
+    }
+
+    text = text
+      .replace(/^[-*]\s+/, '')
+      .replace(/^\d+\.\s+/, '')
+      .replace(/^`([^`]+)`$/, '$1')
+      .trim();
+
+    if (!text || text.length < 2) {
+      continue;
+    }
+
+    if (
+      /^\/?(?:mcp|skills)\s+list/i.test(text) ||
+      /^(available|configured|installed|loaded|here are|name\b|server\b)/i.test(text)
+    ) {
+      continue;
+    }
+
+    if (!seen.has(text.toLowerCase())) {
+      seen.add(text.toLowerCase());
+      items.push(text);
+    }
+  }
+
+  return items.slice(0, 50);
+};
+
+const extractSkillNames = (items) => {
+  const names = [];
+  const seen = new Set();
+
+  for (const item of items) {
+    const match = item.match(/^([A-Za-z0-9][A-Za-z0-9._-]*)/);
+    if (!match) {
+      continue;
+    }
+
+    const name = match[1];
+    const key = name.toLowerCase();
+    if (seen.has(key)) {
+      continue;
+    }
+
+    seen.add(key);
+    names.push(name);
+  }
+
+  return names;
+};
+
+const runGeminiCliCommand = (args, timeoutMs = 15000) => new Promise((resolve, reject) => {
+  const command = isWin ? 'gemini.cmd' : 'gemini';
+  const child = spawn(command, args, {
+    cwd: GEMINI_DIR,
+    env: process.env,
+    shell: false,
+    windowsHide: true
+  });
+
+  let stdout = '';
+  let stderr = '';
+  let finished = false;
+
+  const timer = setTimeout(() => {
+    if (finished) {
+      return;
+    }
+
+    finished = true;
+    child.kill('SIGTERM');
+    reject(new Error(`Gemini CLI command timed out: ${command} ${args.join(' ')}`));
+  }, timeoutMs);
+
+  child.stdout.on('data', (chunk) => {
+    stdout += chunk.toString();
+  });
+
+  child.stderr.on('data', (chunk) => {
+    stderr += chunk.toString();
+  });
+
+  child.on('error', (err) => {
+    if (finished) {
+      return;
+    }
+
+    finished = true;
+    clearTimeout(timer);
+    reject(err);
+  });
+
+  child.on('close', (code) => {
+    if (finished) {
+      return;
+    }
+
+    finished = true;
+    clearTimeout(timer);
+
+    if (code !== 0) {
+      reject(new Error(`Gemini CLI exited with code ${code}: ${stderr || stdout}`));
+      return;
+    }
+
+    resolve({
+      stdout,
+      stderr
+    });
+  });
+});
+
+const parseMcpNamesFromCliOutput = (output) => {
+  const names = [];
+  const seen = new Set();
+  const lines = (output || '').split(/\r?\n/);
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || /^configured mcp servers:?$/i.test(trimmed)) {
+      continue;
+    }
+
+    const match = trimmed.match(/^(?:[✓*\-]\s+)?([A-Za-z0-9][A-Za-z0-9._-]*)(?:\s|:|$)/);
+    if (!match) {
+      continue;
+    }
+
+    const name = match[1];
+    const key = name.toLowerCase();
+    if (seen.has(key)) {
+      continue;
+    }
+
+    seen.add(key);
+    names.push(name);
+  }
+
+  return names;
+};
+
+const listMcpServersFromCli = async () => {
+  const { stdout, stderr } = await runGeminiCliCommand(['mcp', 'list']);
+  return parseMcpNamesFromCliOutput(`${stdout}\n${stderr}`);
+};
+
+const listSkillsFromCli = async () => {
+  const { stdout, stderr } = await runGeminiCliCommand(['skills', 'list', '--all']);
+  const parsed = parseSimpleList(`${stdout}\n${stderr}`);
+  return extractSkillNames(parsed);
+};
+
+const runWorkspacePrompt = async (scope, prompt, agentName) => {
+  // Always use flash for internal workspace utility prompts — never call the router API for these.
+  let selectedModel = DEFAULT_CLI_MODEL;
+  let sessionId = await ensureWorkspaceSession(scope, selectedModel);
+  const streamStartIndex = snapshotSessionStreamTextIndex(sessionId);
+
+  let promptResult;
+  try {
+    promptResult = await sendRpcRequestWithFallback([
+      {
+        method: 'session/prompt',
+        params: {
+          sessionId,
+          prompt: [{ type: 'text', text: prompt }]
+        }
+      },
+      {
+        method: 'prompt',
+        params: {
+          sessionId,
+          content: [{ type: 'text', text: prompt }]
+        }
+      }
+    ], {
+      timeoutMs: 180000
+    });
+  } catch (err) {
+    if (!(selectedModel === CLI_MODEL_BY_TIER.flash && isRateLimitError(err))) {
+      throw err;
+    }
+
+    selectedModel = CLI_MODEL_BY_TIER.pro;
+    sessionId = await ensureWorkspaceSession(scope, selectedModel);
+    promptResult = await sendRpcRequestWithFallback([
+      {
+        method: 'session/prompt',
+        params: {
+          sessionId,
+          prompt: [{ type: 'text', text: prompt }]
+        }
+      },
+      {
+        method: 'prompt',
+        params: {
+          sessionId,
+          content: [{ type: 'text', text: prompt }]
+        }
+      }
+    ], {
+      timeoutMs: 180000
+    });
+  }
+
+  recordPromptUsage(promptResult, agentName, selectedModel);
+
+  const streamedText = getSessionStreamTextSince(sessionId, streamStartIndex);
+  const text = streamedText || extractPromptText(promptResult);
+
+  return {
+    model: selectedModel,
+    text: text || ''
+  };
+};
+
+const listSubdirectories = async (parentDir) => {
+  try {
+    const entries = await fs.readdir(parentDir, { withFileTypes: true });
+    return entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name);
+  } catch {
+    return [];
+  }
+};
+
+const fileExists = async (filePath) => {
+  try {
+    await fs.access(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+const listInstalledSkills = async () => {
+  const home = os.homedir();
+  const collected = new Set();
+
+  const copilotSkillsRoot = path.join(home, '.copilot', 'skills');
+  const copilotSkillDirs = await listSubdirectories(copilotSkillsRoot);
+  for (const skillName of copilotSkillDirs) {
+    const skillFile = path.join(copilotSkillsRoot, skillName, 'SKILL.md');
+    if (await fileExists(skillFile)) {
+      collected.add(skillName);
+    }
+  }
+
+  const extensionRoots = [
+    path.join(home, '.vscode-server', 'extensions'),
+    path.join(home, '.vscode-server-insiders', 'extensions'),
+    path.join(home, '.vscode', 'extensions')
+  ];
+
+  for (const extensionsRoot of extensionRoots) {
+    const extensionDirs = await listSubdirectories(extensionsRoot);
+    for (const extDir of extensionDirs) {
+      const candidateSkillsRoots = [
+        path.join(extensionsRoot, extDir, 'src', 'lm', 'skills'),
+        path.join(extensionsRoot, extDir, 'dist', 'lm', 'skills'),
+        path.join(extensionsRoot, extDir, 'lm', 'skills'),
+        path.join(extensionsRoot, extDir, 'skills')
+      ];
+
+      for (const skillsRoot of candidateSkillsRoots) {
+        const skillDirs = await listSubdirectories(skillsRoot);
+        for (const skillName of skillDirs) {
+          const skillFile = path.join(skillsRoot, skillName, 'SKILL.md');
+          if (await fileExists(skillFile)) {
+            collected.add(skillName);
+          }
+        }
+      }
+    }
+  }
+
+  return Array.from(collected).sort((a, b) => a.localeCompare(b));
+};
+
+const readJsonFile = async (filePath) => {
+  try {
+    const raw = await fs.readFile(filePath, 'utf8');
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+};
+
+const normalizeNameList = (values) => {
+  const names = new Set();
+
+  for (const value of values) {
+    if (typeof value !== 'string') {
+      continue;
+    }
+
+    const name = value.trim();
+    if (!name) {
+      continue;
+    }
+
+    names.add(name);
+  }
+
+  return Array.from(names).sort((a, b) => a.localeCompare(b));
+};
+
+const listConfiguredMcpServers = async () => {
+  const home = os.homedir();
+  const configPaths = [
+    path.join(home, '.gemini', 'settings.json'),
+    path.join(home, '.gemini', 'config.json'),
+    path.join(home, '.config', 'gemini', 'settings.json'),
+    path.join(GEMINI_DIR, '.gemini', 'settings.json'),
+    path.join(GEMINI_DIR, '.gemini', 'config.json')
+  ];
+
+  const collected = new Set();
+
+  for (const configPath of configPaths) {
+    const parsed = await readJsonFile(configPath);
+    if (!parsed || typeof parsed !== 'object') {
+      continue;
+    }
+
+    const mcpServers = parsed.mcpServers || parsed.mcp_servers || parsed.mcp;
+    if (!mcpServers || typeof mcpServers !== 'object') {
+      continue;
+    }
+
+    for (const name of Object.keys(mcpServers)) {
+      if (typeof name === 'string' && name.trim()) {
+        collected.add(name.trim());
+      }
+    }
+  }
+
+  return Array.from(collected).sort((a, b) => a.localeCompare(b));
+};
+
+const extractMcpServerNames = (items) => {
+  const names = [];
+  const seen = new Set();
+
+  for (const item of items) {
+    if (typeof item !== 'string') {
+      continue;
+    }
+
+    const token = item.trim().split(/\s+/)[0] || '';
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(token)) {
+      continue;
+    }
+
+    const normalized = token.toLowerCase();
+    if (
+      normalized === 'name' ||
+      normalized === 'names' ||
+      normalized === 'server' ||
+      normalized === 'servers' ||
+      normalized === 'mcp'
+    ) {
+      continue;
+    }
+
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      names.push(token);
+    }
+  }
+
+  return names;
+};
+
 const isRateLimitError = (err) => {
   if (!err) return false;
 
@@ -779,6 +1252,25 @@ const sanitizeEmailSummary = (summary) => {
     .replace(/^Here is (?:a |the )?summary of your emails[^\n]*\n*/i, '')
     .replace(/^Based on your emails[^\n]*\n*/i, '')
     .trim();
+};
+
+const sanitizeAgendaSummary = (summary) => {
+  if (!summary || typeof summary !== 'string') {
+    return '';
+  }
+
+  let cleaned = summary.trim();
+
+  // Strip leading tool-intent narration frequently produced by MCP planning.
+  cleaned = cleaned.replace(/^(?:\s*I will[^.!?]*[.!?]\s*)+/i, '').trim();
+
+  const sectionStart = cleaned.search(/(?:^|\n)(#{1,6}\s*)?(Urgent Action Items|Actionable Items|Meetings|Today's Agenda)\b/i);
+  if (sectionStart >= 0) {
+    const normalizedStart = cleaned[sectionStart] === '\n' ? sectionStart + 1 : sectionStart;
+    return cleaned.slice(normalizedStart).trim();
+  }
+
+  return cleaned;
 };
 
 const recordPromptUsage = (promptResult, agentName, selectedModel) => {
@@ -970,6 +1462,10 @@ io.on('connection', (socket) => {
     socket.emit('chat_stream', '\n[Backend] Gemini ACP process ready.\n');
   }
 
+  ensureAcpProcess().catch((err) => {
+    emitBackendError('Failed to initialize ACP session on socket connect', err);
+  });
+
   socket.on('tool_response', (response) => {
     const pending = pendingToolCalls.get(response.id);
 
@@ -992,7 +1488,7 @@ io.on('connection', (socket) => {
 
     try {
       let selectedModel = await determineRequiredModel(msg);
-      socket.emit('chat_stream', `\n[Backend] Router selected ${selectedModel}.\n`);
+      socket.emit('chat_meta', { model: selectedModel });
       const sessionId = await ensureAcpProcess();
       await ensureSessionModel(sessionId, selectedModel);
 
@@ -1032,7 +1528,7 @@ io.on('connection', (socket) => {
         }
 
         selectedModel = CLI_MODEL_BY_TIER.pro;
-        socket.emit('chat_stream', `\n[Backend] Flash TPM limit hit, retrying on ${selectedModel}.\n`);
+        socket.emit('chat_meta', { model: selectedModel });
         await ensureSessionModel(sessionId, selectedModel);
 
         promptResult = await sendRpcRequestWithFallback([
@@ -1065,6 +1561,11 @@ io.on('connection', (socket) => {
         });
       }
 
+      socket.emit('chat_meta', {
+        model: selectedModel,
+        ...extractMessageTokenBreakdown(promptResult)
+      });
+
       // ContextCompressionService: check token usage and compress if needed
       const tokenCount = extractTokenCount(promptResult);
       if (tokenCount > 0) {
@@ -1077,8 +1578,10 @@ io.on('connection', (socket) => {
       // Record ACP prompt usage
       recordPromptUsage(promptResult, 'main', selectedModel);
 
+      flushMainStreamEmitBuffer();
       socket.emit('chat_done');
     } catch (err) {
+      flushMainStreamEmitBuffer();
       emitBackendError('Error sending message to ACP', err);
       socket.emit('chat_done', { code: null, reason: 'send_request_error' });
     }
@@ -1132,7 +1635,7 @@ app.get('/api/usage', (_req, res) => {
 });
 
 app.post('/api/workspace/agenda/refresh', async (_req, res) => {
-  const prompt = 'summarize my calendar agenda for today. List urgent action items first, then meetings in chronological order.';
+  const prompt = 'summarize my calendar agenda for today. Return only the final summary content with no preamble, no narration, no tool steps, and no status updates. List urgent action items first, then meetings in chronological order.';
 
   try {
     let selectedModel = await determineRequiredModel(prompt);
@@ -1188,7 +1691,9 @@ app.post('/api/workspace/agenda/refresh', async (_req, res) => {
 
     recordPromptUsage(promptResult, 'workspace_agenda', selectedModel);
 
-    const summary = extractPromptText(promptResult) || getSessionStreamTextSince(sessionId, streamStartIndex);
+    const streamedSummary = getSessionStreamTextSince(sessionId, streamStartIndex);
+    const rawSummary = streamedSummary || extractPromptText(promptResult);
+    const summary = sanitizeAgendaSummary(rawSummary);
     res.json({
       prompt,
       model: selectedModel,
@@ -1261,7 +1766,8 @@ app.post('/api/workspace/emails/refresh', async (_req, res) => {
 
     recordPromptUsage(promptResult, 'workspace_recent_emails', selectedModel);
 
-    const rawSummary = extractPromptText(promptResult) || getSessionStreamTextSince(sessionId, streamStartIndex);
+    const streamedSummary = getSessionStreamTextSince(sessionId, streamStartIndex);
+    const rawSummary = streamedSummary || extractPromptText(promptResult);
     const summary = sanitizeEmailSummary(rawSummary);
     res.json({
       prompt,
@@ -1273,6 +1779,76 @@ app.post('/api/workspace/emails/refresh', async (_req, res) => {
     console.error('[Workspace] Failed to refresh recent emails summary', err);
     res.status(500).json({
       error: 'Failed to summarize emails from ACP',
+      detail: err?.message || String(err)
+    });
+  }
+});
+
+app.get('/api/workspace/mcp', async (_req, res) => {
+  try {
+    const sources = [];
+    let fromCli = [];
+    try {
+      fromCli = await listMcpServersFromCli();
+      if (fromCli.length > 0) {
+        sources.push('gemini_cli');
+      }
+    } catch {
+      // Keep returning deterministic sources if CLI fetch fails.
+    }
+
+    const fromConfig = await listConfiguredMcpServers();
+    if (fromConfig.length > 0) {
+      sources.push('config');
+    }
+
+    const items = normalizeNameList([...fromCli, ...fromConfig]);
+
+    res.json({
+      items,
+      source: sources.length > 0 ? sources.join('+') : 'none',
+      promptModel: null,
+      refreshedAt: new Date().toISOString()
+    });
+  } catch (err) {
+    console.error('[Workspace] Failed to fetch MCP list', err);
+    res.status(500).json({
+      error: 'Failed to list MCP servers',
+      detail: err?.message || String(err)
+    });
+  }
+});
+
+app.get('/api/workspace/skills', async (_req, res) => {
+  try {
+    const sources = [];
+    let fromCli = [];
+    try {
+      fromCli = await listSkillsFromCli();
+      if (fromCli.length > 0) {
+        sources.push('gemini_cli');
+      }
+    } catch {
+      // Keep returning deterministic sources if CLI fetch fails.
+    }
+
+    const fromFilesystem = await listInstalledSkills();
+    if (fromFilesystem.length > 0) {
+      sources.push('filesystem');
+    }
+
+    const skills = normalizeNameList([...fromCli, ...fromFilesystem]);
+
+    res.json({
+      skills,
+      source: sources.length > 0 ? sources.join('+') : 'none',
+      promptModel: null,
+      refreshedAt: new Date().toISOString()
+    });
+  } catch (err) {
+    console.error('[Workspace] Failed to fetch skills list', err);
+    res.status(500).json({
+      error: 'Failed to list skills',
       detail: err?.message || String(err)
     });
   }
