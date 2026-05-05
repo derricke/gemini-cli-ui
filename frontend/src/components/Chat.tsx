@@ -75,11 +75,15 @@ export function Chat({ messages, onAddMessage, onUpdateMessage, onAppendMessage,
     const lines = normalized.split('\n');
     const statusLines: string[] = [];
     const contentLines: string[] = [];
+    let pendingLeadingBlankLines = 0;
+    let hasContent = false;
 
     for (const line of lines) {
       const trimmed = line.trim();
       if (!trimmed) {
-        if (contentLines.length > 0) {
+        if (!hasContent) {
+          pendingLeadingBlankLines += 1;
+        } else {
           contentLines.push('');
         }
         continue;
@@ -87,6 +91,13 @@ export function Chat({ messages, onAddMessage, onUpdateMessage, onAppendMessage,
 
       const hasStatusPrefix = streamStatusPrefixes.some(prefix => trimmed.startsWith(prefix));
       if (!hasStatusPrefix) {
+        if (!hasContent && pendingLeadingBlankLines > 0) {
+          for (let i = 0; i < pendingLeadingBlankLines; i += 1) {
+            contentLines.push('');
+          }
+          pendingLeadingBlankLines = 0;
+        }
+        hasContent = true;
         contentLines.push(line);
         continue;
       }
