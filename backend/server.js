@@ -1,3 +1,5 @@
+require('dotenv').config();
+
 const express = require('express');
 const http = require('http');
 const { Server } = require('socket.io');
@@ -1436,6 +1438,99 @@ const ensureSessionModel = async (sessionId, modelId) => {
     }, {
       timeoutMs: 30000
     });
+
+    const runMainChatPrompt = async (msg, { socket = null } = {}) => {
+      let selectedModel = await determineRequiredModel(msg);
+      if (socket) {
+        socket.emit('chat_meta', { model: selectedModel });
+      }
+
+      const sessionId = await ensureAcpProcess();
+      await ensureSessionModel(sessionId, selectedModel);
+      const streamStartIndex = snapshotSessionStreamTextIndex(sessionId);
+
+      const runPromptWithModel = async (modelId) => {
+        await ensureSessionModel(sessionId, modelId);
+        if (socket) {
+          socket.emit('chat_meta', { model: modelId });
+        }
+
+        return sendRpcRequestWithFallback([
+          {
+            method: 'session/prompt',
+            params: {
+              sessionId,
+              prompt: [
+                {
+                  type: 'text',
+                  text: msg
+                }
+              ]
+            }
+          },
+          {
+            method: 'prompt',
+            params: {
+              sessionId,
+              content: [
+                {
+                  type: 'text',
+                  text: msg
+                }
+              ]
+            }
+          }
+        ], {
+          timeoutMs: 180000
+        });
+      };
+
+      let promptResult;
+      try {
+        promptResult = await runPromptWithModel(selectedModel);
+      } catch (err) {
+        if (!(selectedModel === CLI_MODEL_BY_TIER.flash && isRateLimitError(err))) {
+          throw err;
+        }
+
+        selectedModel = CLI_MODEL_BY_TIER.pro;
+        promptResult = await runPromptWithModel(selectedModel);
+      }
+
+      const tokenBreakdown = extractMessageTokenBreakdown(promptResult);
+      if (socket) {
+        socket.emit('chat_meta', {
+          model: selectedModel,
+          ...tokenBreakdown
+        });
+      }
+
+      const tokenCount = extractTokenCount(promptResult);
+      if (tokenCount > 0) {
+        console.log(`[ACP] Token usage after prompt: ${tokenCount}`);
+        if (tokenCount >= CONTEXT_COMPRESSION_TOKEN_THRESHOLD) {
+          await triggerContextCompression();
+        }
+      }
+
+      recordPromptUsage(promptResult, 'main', selectedModel);
+
+      const streamedText = getSessionStreamTextSince(sessionId, streamStartIndex);
+      const reply = streamedText || extractPromptText(promptResult) || '';
+
+      flushMainStreamEmitBuffer();
+
+      if (socket) {
+        socket.emit('chat_done');
+      }
+
+      return {
+        model: selectedModel,
+        reply,
+        inputTokens: tokenBreakdown.inputTokens || 0,
+        outputTokens: tokenBreakdown.outputTokens || 0
+      };
+    };
     currentSessionModelId = modelId;
     emitToSockets('chat_stream', `\n[Backend] Session model set to ${modelId}.\n`);
   } catch (err) {
@@ -1487,102 +1582,10 @@ io.on('connection', (socket) => {
     console.log('Received message from UI:', msg);
 
     try {
-      let selectedModel = await determineRequiredModel(msg);
-      socket.emit('chat_meta', { model: selectedModel });
-      const sessionId = await ensureAcpProcess();
-      await ensureSessionModel(sessionId, selectedModel);
-
-      let promptResult;
-      try {
-        promptResult = await sendRpcRequestWithFallback([
-          {
-            method: 'session/prompt',
-            params: {
-              sessionId,
-              prompt: [
-                {
-                  type: 'text',
-                  text: msg
-                }
-              ]
-            }
-          },
-          {
-            method: 'prompt',
-            params: {
-              sessionId,
-              content: [
-                {
-                  type: 'text',
-                  text: msg
-                }
-              ]
-            }
-          }
-        ], {
-          timeoutMs: 180000
-        });
-      } catch (err) {
-        if (!(selectedModel === CLI_MODEL_BY_TIER.flash && isRateLimitError(err))) {
-          throw err;
-        }
-
-        selectedModel = CLI_MODEL_BY_TIER.pro;
-        socket.emit('chat_meta', { model: selectedModel });
-        await ensureSessionModel(sessionId, selectedModel);
-
-        promptResult = await sendRpcRequestWithFallback([
-          {
-            method: 'session/prompt',
-            params: {
-              sessionId,
-              prompt: [
-                {
-                  type: 'text',
-                  text: msg
-                }
-              ]
-            }
-          },
-          {
-            method: 'prompt',
-            params: {
-              sessionId,
-              content: [
-                {
-                  type: 'text',
-                  text: msg
-                }
-              ]
-            }
-          }
-        ], {
-          timeoutMs: 180000
-        });
-      }
-
-      socket.emit('chat_meta', {
-        model: selectedModel,
-        ...extractMessageTokenBreakdown(promptResult)
-      });
-
-      // ContextCompressionService: check token usage and compress if needed
-      const tokenCount = extractTokenCount(promptResult);
-      if (tokenCount > 0) {
-        console.log(`[ACP] Token usage after prompt: ${tokenCount}`);
-        if (tokenCount >= CONTEXT_COMPRESSION_TOKEN_THRESHOLD) {
-          await triggerContextCompression();
-        }
-      }
-
-      // Record ACP prompt usage
-      recordPromptUsage(promptResult, 'main', selectedModel);
-
-      flushMainStreamEmitBuffer();
-      socket.emit('chat_done');
+      await runMainChatPrompt(msg, { socket });
     } catch (err) {
-      flushMainStreamEmitBuffer();
       emitBackendError('Error sending message to ACP', err);
+      flushMainStreamEmitBuffer();
       socket.emit('chat_done', { code: null, reason: 'send_request_error' });
     }
   });
@@ -1632,6 +1635,36 @@ process.on('exit', () => stopAcpProcess('process_exit'));
 
 app.get('/api/usage', (_req, res) => {
   res.json(serializeUsageStats());
+});
+
+app.post('/api/chat', async (req, res) => {
+  const msg = req.body?.message || req.body?.prompt || req.query?.message || req.query?.prompt;
+
+  if (!msg || typeof msg !== 'string' || !msg.trim()) {
+    res.status(400).json({
+      error: 'Missing message'
+    });
+    return;
+  }
+
+  try {
+    const result = await runMainChatPrompt(msg.trim());
+    res.json({
+      message: msg.trim(),
+      model: result.model,
+      reply: result.reply,
+      inputTokens: result.inputTokens,
+      outputTokens: result.outputTokens,
+      refreshedAt: new Date().toISOString()
+    });
+  } catch (err) {
+    console.error('[Backend] Failed to handle direct chat request', err);
+    flushMainStreamEmitBuffer();
+    res.status(500).json({
+      error: 'Failed to handle chat request',
+      detail: err?.message || String(err)
+    });
+  }
 });
 
 app.post('/api/workspace/agenda/refresh', async (_req, res) => {
