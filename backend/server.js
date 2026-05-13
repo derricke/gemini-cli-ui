@@ -37,7 +37,7 @@ const CLI_MODEL_BY_TIER = {
   pro: 'gemini-3.1-pro-preview'
 };
 const DEFAULT_CLI_MODEL = CLI_MODEL_BY_TIER.flash;
-const ROUTER_MODEL_ID = 'gemini-3.1-flash-lite-preview';
+const ROUTER_MODEL_ID = 'gemini-3.1-flash-lite';
 const routerEnabled = process.env.ROUTER_ENABLED !== '0' && process.env.ROUTER_ENABLED !== 'false';
 // Trigger context compression (new session with parentSessionId) when token usage
 // in a prompt response exceeds this threshold. Keeps context window healthy.
@@ -1438,99 +1438,6 @@ const ensureSessionModel = async (sessionId, modelId) => {
     }, {
       timeoutMs: 30000
     });
-
-    const runMainChatPrompt = async (msg, { socket = null } = {}) => {
-      let selectedModel = await determineRequiredModel(msg);
-      if (socket) {
-        socket.emit('chat_meta', { model: selectedModel });
-      }
-
-      const sessionId = await ensureAcpProcess();
-      await ensureSessionModel(sessionId, selectedModel);
-      const streamStartIndex = snapshotSessionStreamTextIndex(sessionId);
-
-      const runPromptWithModel = async (modelId) => {
-        await ensureSessionModel(sessionId, modelId);
-        if (socket) {
-          socket.emit('chat_meta', { model: modelId });
-        }
-
-        return sendRpcRequestWithFallback([
-          {
-            method: 'session/prompt',
-            params: {
-              sessionId,
-              prompt: [
-                {
-                  type: 'text',
-                  text: msg
-                }
-              ]
-            }
-          },
-          {
-            method: 'prompt',
-            params: {
-              sessionId,
-              content: [
-                {
-                  type: 'text',
-                  text: msg
-                }
-              ]
-            }
-          }
-        ], {
-          timeoutMs: 180000
-        });
-      };
-
-      let promptResult;
-      try {
-        promptResult = await runPromptWithModel(selectedModel);
-      } catch (err) {
-        if (!(selectedModel === CLI_MODEL_BY_TIER.flash && isRateLimitError(err))) {
-          throw err;
-        }
-
-        selectedModel = CLI_MODEL_BY_TIER.pro;
-        promptResult = await runPromptWithModel(selectedModel);
-      }
-
-      const tokenBreakdown = extractMessageTokenBreakdown(promptResult);
-      if (socket) {
-        socket.emit('chat_meta', {
-          model: selectedModel,
-          ...tokenBreakdown
-        });
-      }
-
-      const tokenCount = extractTokenCount(promptResult);
-      if (tokenCount > 0) {
-        console.log(`[ACP] Token usage after prompt: ${tokenCount}`);
-        if (tokenCount >= CONTEXT_COMPRESSION_TOKEN_THRESHOLD) {
-          await triggerContextCompression();
-        }
-      }
-
-      recordPromptUsage(promptResult, 'main', selectedModel);
-
-      const streamedText = getSessionStreamTextSince(sessionId, streamStartIndex);
-      const reply = streamedText || extractPromptText(promptResult) || '';
-
-      flushMainStreamEmitBuffer();
-
-      if (socket) {
-        socket.emit('chat_done');
-      }
-
-      return {
-        model: selectedModel,
-        reply,
-        inputTokens: tokenBreakdown.inputTokens || 0,
-        outputTokens: tokenBreakdown.outputTokens || 0
-      };
-    };
     currentSessionModelId = modelId;
     emitToSockets('chat_stream', `\n[Backend] Session model set to ${modelId}.\n`);
   } catch (err) {
@@ -1547,7 +1454,98 @@ const ensureSessionModel = async (sessionId, modelId) => {
   }
 };
 
+const runMainChatPrompt = async (msg, { socket = null } = {}) => {
+  let selectedModel = await determineRequiredModel(msg);
+  if (socket) {
+    socket.emit('chat_meta', { model: selectedModel });
+  }
 
+  const sessionId = await ensureAcpProcess();
+  await ensureSessionModel(sessionId, selectedModel);
+  const streamStartIndex = snapshotSessionStreamTextIndex(sessionId);
+
+  const runPromptWithModel = async (modelId) => {
+    await ensureSessionModel(sessionId, modelId);
+    if (socket) {
+      socket.emit('chat_meta', { model: modelId });
+    }
+
+    return sendRpcRequestWithFallback([
+      {
+        method: 'session/prompt',
+        params: {
+          sessionId,
+          prompt: [
+            {
+              type: 'text',
+              text: msg
+            }
+          ]
+        }
+      },
+      {
+        method: 'prompt',
+        params: {
+          sessionId,
+          content: [
+            {
+              type: 'text',
+              text: msg
+            }
+          ]
+        }
+      }
+    ], {
+      timeoutMs: 180000
+    });
+  };
+
+  let promptResult;
+  try {
+    promptResult = await runPromptWithModel(selectedModel);
+  } catch (err) {
+    if (!(selectedModel === CLI_MODEL_BY_TIER.flash && isRateLimitError(err))) {
+      throw err;
+    }
+
+    selectedModel = CLI_MODEL_BY_TIER.pro;
+    promptResult = await runPromptWithModel(selectedModel);
+  }
+
+  const tokenBreakdown = extractMessageTokenBreakdown(promptResult);
+  if (socket) {
+    socket.emit('chat_meta', {
+      model: selectedModel,
+      ...tokenBreakdown
+    });
+  }
+
+  const tokenCount = extractTokenCount(promptResult);
+  if (tokenCount > 0) {
+    console.log(`[ACP] Token usage after prompt: ${tokenCount}`);
+    if (tokenCount >= CONTEXT_COMPRESSION_TOKEN_THRESHOLD) {
+      await triggerContextCompression();
+    }
+  }
+
+  recordPromptUsage(promptResult, 'main', selectedModel);
+
+  const streamedText = getSessionStreamTextSince(sessionId, streamStartIndex);
+  const reply = streamedText || extractPromptText(promptResult) || '';
+
+  flushMainStreamEmitBuffer();
+
+  if (socket) {
+    socket.emit('chat_done');
+  }
+
+  return {
+    model: selectedModel,
+    reply,
+    inputTokens: tokenBreakdown.inputTokens || 0,
+    outputTokens: tokenBreakdown.outputTokens || 0
+  };
+};
 
 io.on('connection', (socket) => {
   console.log('Frontend connected:', socket.id);
