@@ -1,5 +1,17 @@
 {
   "name": "gemini-command-center",
+  "version": "0.1.0",
+  "description": "An Electron-based GUI and Node.js backend for interacting with Gemini via the CLI and Model Context Protocol (MCP).",
+  "license": "MIT",
+  "keywords": [
+    "gemini",
+    "ai",
+    "cli",
+    "gui",
+    "electron",
+    "mcp",
+    "generative-ai"
+  ],
   "scripts": {
     "start:backend": "node backend/server.js",
     "start:frontend": "cd frontend && npm run electron:dev"
